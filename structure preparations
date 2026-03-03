@@ -1,0 +1,309 @@
+# PIPELINE
+# Get high level information from CIFs
+def CIF_metadata(file_path: str | Path, silenced = False) -> dict:
+    # en el futuro posible cuidado con {'.', '?', ''} 
+    # No copy paste functions, variable names inside
+    def clean(string) -> str | None:
+        return gemmi.cif.as_string(string).strip().strip('"').strip("'").strip()
+    def search(*tag_paths: tuple[str, str]) -> str | None:
+        for tag in tag_paths:
+            table = cif_block.find(tag.split(".")[0]+".", [tag.split(".")[1]])
+            for row in table:
+                val = clean(row[0])
+                if val:
+                    return val
+        return None
+    # read file
+    doc = gemmi.cif.read_file(str(file_path))
+    cif_block = doc.sole_block()
+
+    resolution = search(
+        ('_refine.ls_d_res_high'),
+        ('_reflns.d_resolution_high'))
+    organism = search(
+        ('_entity_src_gen.pdbx_gene_src_scientific_name'),
+        ('_entity_src_nat.pdbx_organism_scientific_name'),
+        ('_entity_src_nat.pdbx_organism_scientific'),)
+    if organism == None:
+        organism = search(('_entity_src_gen.gene_src_common_name'),
+        ('_entity_src_nat.common_name'),)
+    expression_system = search(
+        ('_entity_src_gen.pdbx_host_org_scientific_name'),
+        ('_entity_src_gen.host_org_scientific_name'),)
+    metadata_cif = {
+        "PDB Code":          search(('_entry.id'),),
+        "Method":            search(('_exptl.method')),
+        "Resolution (Å)":    float(resolution),
+        "Organism":          organism,
+        "Expression System": expression_system,
+        "Deposition Date":   search(('_pdbx_database_status.recvd_initial_deposition_date')),
+        "Oficial Name":      search(('_struct.title')),
+    }
+    if not silenced:
+        print(f"PDB Code: {metadata_cif['PDB Code']}")
+        print(f"  Method: {metadata_cif['Method']}") 
+        print(f"  Resolution (Å): {metadata_cif['Resolution (Å)']}") 
+        print(f"  Organism: {metadata_cif['Organism']}") 
+        print(f"  Expression System: {metadata_cif['Expression System']}") 
+        print(f"  Deposition Date: {metadata_cif['Deposition Date']}") 
+        print(f"  Oficial Name: {metadata_cif['Oficial Name']}")
+    return metadata_cif 
+
+#Get sequences from CIFs
+#
+def CIF_sequences(cif_path: str | Path, silenced = False):
+    
+    def is_cyclic_peptide(structure, chain_ids):
+        model = structure[0]
+        for chain_id in chain_ids:
+            polymer = model[chain_id].get_polymer()
+            residues = list(polymer)
+            if len(residues) < 2:
+                continue
+
+            for conn in structure.connections:
+                p1, p2 = conn.partner1, conn.partner2
+                if p1.chain_name != chain_id or p2.chain_name != chain_id:
+                    continue
+                s1, s2 = p1.res_id.seqid, p2.res_id.seqid
+                if ({s1, s2} == {residues[0].seqid, residues[-1].seqid}):
+                    return True
+        return False
+    
+    structure = gemmi.read_structure(str(cif_path))
+    summary_sequences = {}
+    if not silenced:
+        print("Ξ" * 30)
+        print(structure.name)
+        print("Ξ" * 30)
+    for entity in structure.entities:
+        if entity.entity_type == gemmi.EntityType.Polymer:
+            sequence = list(entity.full_sequence)
+            poly_type = entity.polymer_type.name 
+            # author named chains
+            subchain_to_author = {}
+            model = structure[0]
+            for chain in model:
+                for residue in chain:
+                    if residue.subchain and residue.subchain not in subchain_to_author:
+                        subchain_to_author[residue.subchain] = chain.name
+            chain_ids = [subchain_to_author[sc] for sc in entity.subchains if sc in subchain_to_author]
+
+            if poly_type.upper() == "DNA":
+                sequence = convert_to_DNAoneletter(sequence)
+                
+            if poly_type.upper() == "RNA":
+                sequence = "".join(sequence)
+            
+            #SEP => Ser, TPO => Thr, PTR => Tyr, | Acetylazion deleted | len | N_stranges not typicals
+            # PTMs_swaps = {
+            #     # Phosphorylations
+            #     "SEP": "SER",   # phosphoserine
+            #     "TPO": "THR",   # phosphothreonine
+            #     "PTR": "TYR",   # phosphotyrosine
+            #     # Cysteine variants
+            #     "MSE": "MET",   # selenomethionine
+            #     "CME": "CYS",   # S-carboxymethyl-L-cysteine
+            #     "CMT": "CYS",   # methylcarboxycysteine
+            #     "CSS": "CYS",   # S-mercaptocysteine
+            #     "OCS": "CYS",   # cysteinesulfonic acid
+            #     "CSD": "CYS",   # 3-sulfinoalanine
+            #     "CSO": "CYS",   # S-hydroxycysteine
+            #     "CSX": "CYS",   # S-oxy cysteine
+            #     # Methylations/acetylations on lysine
+            #     "MLY": "LYS",   # N-dimethyl-lysine
+            #     "M3L": "LYS",   # N-trimethyl-lysine
+            #     "ALY": "LYS",   # N(6)-acetyl-lysine
+            #     # Hydroxylations
+            #     "HYP": "PRO",   # hydroxyproline (very common in collagen)
+            #     "HY3": "PRO",   #3-hydroxyproline
+            #     # Other
+            #     "PCA": "GLU",   # pyroglutamic acid
+            #     "NH2": "ASN",   # C-terminal amidation byproduct
+            # }
+            PTMs_swaps = ptm_map
+            unusual_polymer_components  = []
+            if poly_type.upper() == "PEPTIDEL": #original capitalization PeptideL
+                # Limiar de PTMs comunes
+                for n,thing in enumerate(sequence):
+                    if thing == "ACE": # name of acetylizations
+                        unusual_polymer_components.append([n+1, thing])
+                        sequence.pop(0) # quitar acetylacion 
+                        continue
+                    if thing in PTMs_swaps:
+                        unusual_polymer_components.append([n + 1, thing])
+                        sequence[n] = PTMs_swaps[thing]
+                        continue
+                # Casos mas raros: ciclicos, AAs muy inusuales
+                cyclic_peptide = False
+                strange_peptide = False
+                # cyclic
+                cyclic_peptide = is_cyclic_peptide(structure, chain_ids) 
+                # Non typical AAs
+                very_unusual_AAs = 0
+                for n,thing in enumerate(sequence):
+                    if thing not in aa_three_letter:
+                        very_unusual_AAs += 1
+                        strange_peptide = True                
+
+                if not strange_peptide and not cyclic_peptide:
+                    sequence = convert_to_AAoneletter(sequence) # IS normal
+                else:
+                    poly_type = "Non-protein "*strange_peptide + "cyclic "*cyclic_peptide + "PeptideL"  # not normal
+                    
+            info = {
+                "polymer_type":    poly_type,
+                "chains":          chain_ids,
+                "sequence_length": len(sequence),
+                "sequence":        sequence,
+                "PTMs":            unusual_polymer_components,
+            }
+            summary_sequences[entity.name] = info
+            if not silenced:
+                print(f"Entity ID: {entity.name}") # 
+                print(f"  Type:         {info['polymer_type']}")
+                print(f"  Chains:       {info['chains']}")
+                print(f"  Length:       {info['sequence_length']}")
+                print(f"  Seq:          {info['sequence']}")
+                print(f"  Common PTMs:  {info['PTMs']}")
+                print("-" * 30)
+    return summary_sequences
+
+#Get dataframe with locations
+def CIF_dataframe(filepath: str | Path, model_index = 0, silenced = False) -> pd.DataFrame:
+    # common sugars = 'BMA', 'FUL', 'GAL', 'MAN', 'NAG', 'NDG'
+    _POLYMER_TYPE_LABEL = {
+    gemmi.PolymerType.PeptideL:           "PeptideL",
+    gemmi.PolymerType.PeptideD:           "PeptideD",
+    gemmi.PolymerType.Dna:                "DNA",
+    gemmi.PolymerType.Rna:                "RNA",
+    gemmi.PolymerType.DnaRnaHybrid:       "DNA/RNA hybrid",
+    gemmi.PolymerType.SaccharideD:        "saccharide",
+    gemmi.PolymerType.SaccharideL:        "saccharide",
+    gemmi.PolymerType.Pna:                "PNA",
+    gemmi.PolymerType.CyclicPseudoPeptide:"cyclic pseudo-peptide",
+    gemmi.PolymerType.Other:              "unknown polymer",
+    gemmi.PolymerType.Unknown:            "unknown polymer",
+    }
+
+    structure = gemmi.read_structure(str(filepath))
+    structure.setup_entities()
+    structure.assign_subchains()
+
+    if model_index >= len(structure):
+        raise IndexError(
+            f"Multiple models (probably NMR): {model_index} out of range "
+            f"(structure has {len(structure)} models).")
+
+    subchain_comp_type: dict[str, str] = {}
+    for entity in structure.entities:
+        et = entity.entity_type
+        if et == gemmi.EntityType.Water:
+            comp_type = "water"
+        elif et == gemmi.EntityType.NonPolymer:
+            comp_type = "ligand"
+        elif et == gemmi.EntityType.Branched:
+            comp_type = "saccharide"
+        elif et == gemmi.EntityType.Polymer:
+            comp_type = _POLYMER_TYPE_LABEL.get(entity.polymer_type, "polymer")
+        else:
+            comp_type = "unknown"
+
+        for subchain_id in entity.subchains:
+            subchain_comp_type[subchain_id] = comp_type
+
+    origin = structure.name or filepath.stem
+    model  = structure[model_index]
+
+    rows: list[dict] = []
+    for chain in model:
+        for residue in chain:
+            comp_type = subchain_comp_type.get(residue.subchain, "unknown")
+            seqid     = str(residue.seqid)
+
+            for atom in residue:
+                rows.append({
+                    "name/origin":    origin,
+                    "chain":          chain.name,
+                    "residue_name":   residue.name,
+                    "residue_seqid":  seqid,
+                    "atom_name":      atom.name,
+                    "element":        atom.element.name,
+                    "x":              atom.pos.x,
+                    "y":              atom.pos.y,
+                    "z":              atom.pos.z,
+                    "b_iso":          atom.b_iso,
+                    "occupancy":      atom.occ,
+                    "component_type": comp_type,
+                })
+
+    columns = [
+        "name/origin", "chain", "residue_name", "residue_seqid",
+        "atom_name", "element", "x", "y", "z",
+        "b_iso", "occupancy", "component_type",
+    ]
+    if not silenced:
+        origins = np.unique([row['name/origin'] for row in rows])
+        print(f"Adquired data frame: {origins}")
+    return pd.DataFrame(rows, columns=columns)
+
+#CIF use the sequnces information to check and revise the CIF_Data frame: 
+# 
+# file
+path_to = Path(r"C:\Users\APalm\Universidad\Master\TFM\programing\affinity_optimization\PDBmonster")
+cif = "8FIF" #1IGY, 5DK3, 1NKP, 8FIF, 7YV1, 5TB5 
+path_to = path_to / (cif + ".cif")
+my_file = Path(path_to)
+
+def shared_sequences_question(sequences,PDB_df, what_comparing = 'PeptideL', silenced = True):
+    # petide chains in sequences
+    chains_with_petides_seq = [chain for entry in sequences.values() 
+            if entry['polymer_type'].upper() == what_comparing.upper()
+            for chain in entry['chains']] 
+    sequences_chains = sorted(chains_with_petides_seq)
+    # find the chains that contain petides
+    chains = np.unique(PDB_df["chain"])
+    chains_with_petides = []
+    for c in chains:
+        selected_peptide_chain = PDB_df[(PDB_df["chain"] == c) & (PDB_df["component_type"].str.upper() == what_comparing.upper())]
+        unique_content = np.unique(selected_peptide_chain["component_type"])
+        
+        if len(unique_content) > 0:
+            chains_with_petides.append(c)
+    df_chains = sorted(chains_with_petides)
+    # compare chains
+    chains_agrement = sequences_chains == df_chains
+    if not silenced:
+        print("-"*30)
+        print(f"{cif}: {chains_agrement} on {what_comparing}")
+        print(f"Sequences says: {sequences_chains}")
+        print(f"Data frame says: {df_chains}")
+    if chains_agrement:
+        return chains_agrement, df_chains
+    return chains_agrement, []
+
+silenced = False
+# LOAD files
+metadata = CIF_metadata(my_file, silenced=silenced)
+sequences = CIF_sequences(my_file, silenced=silenced)
+PDB_df = CIF_dataframe(my_file, silenced=silenced)
+#reclasify unsual peptides
+unusual_peptides = {
+k: {"unusual_peptide_type": v['polymer_type'], "unusual_chains": v['chains']}
+for k, v in sequences.items()
+if "PeptideL" in v['polymer_type'] and v['polymer_type'] != "PeptideL"
+}
+for strange in unusual_peptides:
+    c_strange = unusual_peptides[strange]
+    new_type_change = c_strange['unusual_peptide_type']
+    chains_apply_change = c_strange['unusual_chains']
+    for chain in chains_apply_change:
+        where_change = (PDB_df["chain"] == chain) & (PDB_df["component_type"] == "PeptideL")
+        PDB_df.loc[where_change, "component_type"] = new_type_change
+
+# CHECK 1): do the chains with X elemnt agree?
+pep_agrement, pep_chains  = shared_sequences_question(sequences,PDB_df, what_comparing = 'PeptideL')
+dna_agrement, dna_chains = shared_sequences_question(sequences,PDB_df, what_comparing = 'DNA')
+rna_agrement, rna_chains = shared_sequences_question(sequences,PDB_df, what_comparing = 'RNA')
+print(cif,pep_agrement,dna_agrement,rna_agrement)
+# CHECK 2): which aminoa cids are present in the coordiantes
